@@ -8608,6 +8608,35 @@ Timestamp,UTC,Callsign,Position,Altitude,Speed,Direction
         return maxA <= 10;
       } catch (e){ return false; }
     }
+    var plainCheckCanvas = null;
+    function tileIsPlainBlue(im){
+      /* A uniform OSM ocean tile is a flat light-blue square
+         (#aad3df and neighbours). Drawn at a low base zoom, one
+         such tile spans ~135 km and reads as a huge blue hole in
+         the chart, so the base builder treats a plain-blue OSM
+         tile as no tile at all and keeps the chart paper colour
+         instead. Sample the pixels: near-zero variance with a
+         blue-dominant mean counts as plain blue. A real street
+         map tile (coastline, land, roads) has variance and is
+         kept. */
+      try {
+        if (!plainCheckCanvas){ plainCheckCanvas = document.createElement('canvas'); plainCheckCanvas.width = plainCheckCanvas.height = 16; }
+        var g = plainCheckCanvas.getContext('2d', { willReadFrequently: true });
+        g.clearRect(0, 0, 16, 16);
+        g.drawImage(im, 0, 0, 16, 16);
+        var d = g.getImageData(0, 0, 16, 16).data;
+        var n = 0, mr = 0, mg = 0, mb = 0, ma = 0;
+        for (var i = 0; i < d.length; i += 4){ mr += d[i]; mg += d[i + 1]; mb += d[i + 2]; ma += d[i + 3]; n++; }
+        mr /= n; mg /= n; mb /= n; ma /= n;
+        if (ma < 200) return false;
+        var v = 0;
+        for (var j = 0; j < d.length; j += 4){
+          v += Math.abs(d[j] - mr) + Math.abs(d[j + 1] - mg) + Math.abs(d[j + 2] - mb);
+        }
+        v /= (n * 3);
+        return v < 6 && mb > mr + 18 && mb >= mg - 4;
+      } catch (e){ return false; }
+    }
     function loadTileImg(url){
       return new Promise(function(resolve){
         var im = new Image();
@@ -8637,7 +8666,11 @@ Timestamp,UTC,Callsign,Position,Altitude,Speed,Direction
       };
     }
     function layerZooms(layer){
-      return { zMax: layer === 'ifr' ? 11 : (layer === 'map' ? 14 : 12),
+      /* Both FAA chart layers cap at z11: the VFR chart is fully
+         legible at z11, and capping there (instead of z12) doubles
+         the ground area whose tiles fit the mosaic budget. The
+         street map keeps its own higher cap. */
+      return { zMax: layer === 'ifr' ? 11 : (layer === 'map' ? 14 : 11),
                zMin: layer === 'ifr' ? 7 : 8 };
     }
     function phoneClassScreen(){
@@ -8657,9 +8690,10 @@ Timestamp,UTC,Callsign,Position,Altitude,Speed,Direction
          text looked blocky and garbled.) The zoom picked is the highest
          served zoom whose tile range still covers the padded bounds
          without cropping. IFR_AreaLow serves real tiles only up to z11
-         (z12 is blank transparent PNGs) while VFR_Sectional goes to
-         z12, so the cap is per layer; blank-tile detection is the
-         second line of defense. The street-map layer (OpenStreetMap)
+         (z12 is blank transparent PNGs) and the VFR layer is capped
+         at z11 as well (see layerZooms), so the cap is per layer;
+         blank-tile detection is the second line of defense. The
+         street-map layer (OpenStreetMap)
          is served up to z19 and is capped at z14 so street names stay
          legible under the follow cameras. */
       var zz = layerZooms(layer);
@@ -8677,7 +8711,21 @@ Timestamp,UTC,Callsign,Position,Altitude,Speed,Direction
        explicit zoom. The canvas pixel budget is 30M px (12M on
        phone-class screens) and the supersample cap is 1.75x.
        opts.noEdgeFade skips the rectangular edge fade entirely
-       (used for the Map layer's mosaic). */
+       (used for the Map layer's mosaic). Further opts, used by
+       the corridor builder (see buildChartSet): opts.pxBudget
+       overrides the canvas pixel budget, opts.forceScale fixes
+       the supersample factor (so every chunk of one corridor
+       shares one scale), opts.tileFilter(tx, ty) restricts which
+       tiles of the range are fetched and drawn, and
+       opts.transparentBg leaves the canvas transparent where no
+       tile is drawn instead of filling it with the paper colour
+       (so a corridor chunk can float over the low-res base), and
+       opts.chartFill makes tiles no chart covers at this zoom
+       fall back to an upscaled lower-zoom chart tile before OSM
+       (and rejects plain-blue OSM ocean tiles outright) — used
+       for the corridor set's low-res base. The returned stats
+       count tile outcomes as chartTiles / osmTiles /
+       failedTiles so a bad base is diagnosable. */
     function buildMosaicRange(chartRange, zc, layer, opts){
       opts = opts || {};
       var W = (chartRange.x1 - chartRange.x0 + 1) * 256;
@@ -8703,24 +8751,37 @@ Timestamp,UTC,Callsign,Position,Altitude,Speed,Direction
          so all-new mosaics) looked like. 12M px is still ~3.5k
          px on a side, far beyond a phone's 1080x1920 recording
          frame, so chart text stays legible there. */
-      var pxBudget = phoneClassScreen() ? 12000000 : 30000000;
-      var scale = Math.min(1.75, 8192 / Math.max(W, H), Math.sqrt(pxBudget / (W * H)));
+      var pxBudget = opts.pxBudget || (phoneClassScreen() ? 12000000 : 30000000);
+      var scale = opts.forceScale || Math.min(1.75, 8192 / Math.max(W, H), Math.sqrt(pxBudget / (W * H)));
       if (!(scale > 0) || !isFinite(scale)) scale = 1;
       canvas.width = Math.round(W * scale); canvas.height = Math.round(H * scale);
       var ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#d8d2bd'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      if (!opts.transparentBg){ ctx.fillStyle = '#d8d2bd'; ctx.fillRect(0, 0, canvas.width, canvas.height); }
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
       ctx.imageSmoothingEnabled = true;
       try { ctx.imageSmoothingQuality = 'high'; } catch (e) {}
-      var stats = { baseLoaded: 0, chartLoaded: 0, chartTried: 0, fallbackLoaded: 0 };
-      function drawTile(img, px, py, size){
-        if (img) ctx.drawImage(img, px - ox, py - oy, size, size);
+      var stats = { baseLoaded: 0, chartLoaded: 0, chartTried: 0, fallbackLoaded: 0,
+                    chartTiles: 0, osmTiles: 0, failedTiles: 0 };
+      function drawTile(img, px, py, size, srcRect){
+        if (!img) return;
+        if (srcRect){
+          /* An upscaled lower-zoom tile: draw only this tile's
+             sub-rectangle of the ancestor image, stretched to
+             fill the tile's slot. */
+          ctx.drawImage(img,
+            srcRect.fx * img.width, srcRect.fy * img.height,
+            srcRect.fw * img.width, srcRect.fh * img.height,
+            px - ox, py - oy, size, size);
+        } else {
+          ctx.drawImage(img, px - ox, py - oy, size, size);
+        }
       }
       var primary = layer === 'ifr' ? ['ifr', 'enrl'] : (layer === 'map' ? ['osm'] : ['vfr']);
       var secondary = layer === 'ifr' ? ['vfr'] : (layer === 'map' ? [] : ['ifr', 'enrl']);
       var tiles = [];
       for (var cx2 = chartRange.x0; cx2 <= chartRange.x1; cx2++){
         for (var cy2 = chartRange.y0; cy2 <= chartRange.y1; cy2++){
+          if (opts.tileFilter && !opts.tileFilter(cx2, cy2)) continue;
           tiles.push({ tx: cx2, ty: cy2, img: null, kind: null });
         }
       }
@@ -8746,11 +8807,75 @@ Timestamp,UTC,Callsign,Position,Altitude,Speed,Direction
         });
       })).then(function(){
         /* Phase 2: only for tiles no FAA chart covers, fetch a plain
-           street map (OpenStreetMap — not satellite) at the same zoom. */
+           street map (OpenStreetMap — not satellite) at the same zoom.
+           When opts.chartFill is set (the corridor set's low-res
+           base), a missing tile first falls back to a lower-zoom
+           CHART tile — the ancestor tile that contains it, upscaled
+           to fill the slot — so the base stays chart even where the
+           base zoom itself has no chart content (over ocean, say).
+           Only if no chart covers the area at any lower zoom is OSM
+           tried, and a plain-blue OSM ocean tile is rejected there:
+           the tile then stays empty and shows the opaque chart
+           paper colour the canvas was filled with — never a flat
+           blue rectangle. */
         var missing = tiles.filter(function(t){ return !t.img; });
+        if (!opts.chartFill){
+          return Promise.all(missing.map(function(tile){
+            return loadTileImg(tileUrl('osm', zc, tile.tx, tile.ty)).then(function(img){
+              /* A plain-blue OSM ocean tile is rejected for the
+                 chart layers, exactly as in the chartFill path
+                 below: drawn at corridor zoom it is a flat blue
+                 rectangle punched into the chart (the coastal
+                 departure tiles are the usual case). The tile
+                 then stays empty — paper colour on a single
+                 mosaic, the low-res base through a corridor
+                 chunk — never flat blue. The Map layer keeps
+                 its ocean tiles: there the blue IS the map. */
+              if (img && (layer === 'map' || !tileIsPlainBlue(img))){ tile.img = img; tile.kind = 'osm'; }
+            });
+          }));
+        }
+        var ancestorCache = {};
+        function ancestorImg(kind, az, ax, ay){
+          var key = kind + '|' + az + '/' + ax + '/' + ay;
+          if (!ancestorCache[key]) ancestorCache[key] = loadTileImg(tileUrl(kind, az, ax, ay));
+          return ancestorCache[key];
+        }
+        function tryAncestor(tile, kinds, dz){
+          var az = zc - dz;
+          if (az < 0) return Promise.resolve(false);
+          var step = Math.pow(2, dz);
+          var ax = Math.floor(tile.tx / step), ay = Math.floor(tile.ty / step);
+          var chain = Promise.resolve(false);
+          kinds.forEach(function(kind){
+            chain = chain.then(function(done){
+              if (done) return done;
+              return ancestorImg(kind, az, ax, ay).then(function(img){
+                if (!img) return false;
+                tile.img = img; tile.kind = 'chart-upscale';
+                tile.srcRect = {
+                  fx: (tile.tx - ax * step) / step, fy: (tile.ty - ay * step) / step,
+                  fw: 1 / step, fh: 1 / step
+                };
+                return true;
+              });
+            });
+          });
+          return chain;
+        }
         return Promise.all(missing.map(function(tile){
-          return loadTileImg(tileUrl('osm', zc, tile.tx, tile.ty)).then(function(img){
-            if (img){ tile.img = img; tile.kind = 'osm'; }
+          var chain = Promise.resolve(false);
+          [1, 2, 3].forEach(function(dz){
+            chain = chain.then(function(done){
+              if (done) return done;
+              return tryAncestor(tile, primary.concat(secondary), dz);
+            });
+          });
+          return chain.then(function(done){
+            if (done) return;
+            return loadTileImg(tileUrl('osm', zc, tile.tx, tile.ty)).then(function(img){
+              if (img && !tileIsPlainBlue(img)){ tile.img = img; tile.kind = 'osm'; }
+            });
           });
         }));
       }).then(function(){
@@ -8758,9 +8883,10 @@ Timestamp,UTC,Callsign,Position,Altitude,Speed,Direction
            drawing happens only after all fetches settle, load timing can
            no longer let a fallback paint over the chart. */
         tiles.forEach(function(tile){
-          if (!tile.img) return;
-          if (tile.kind === 'osm') stats.fallbackLoaded++; else stats.chartLoaded++;
-          drawTile(tile.img, tile.tx * 256, tile.ty * 256, 256);
+          if (!tile.img){ stats.failedTiles++; return; }
+          if (tile.kind === 'osm'){ stats.fallbackLoaded++; stats.osmTiles++; }
+          else { stats.chartLoaded++; stats.chartTiles++; }
+          drawTile(tile.img, tile.tx * 256, tile.ty * 256, 256, tile.srcRect);
         });
         /* Wide edge fade: erase alpha toward all four edges over ~26%
            of the mosaic so the chart melts into the sky instead of
@@ -8801,27 +8927,515 @@ Timestamp,UTC,Callsign,Position,Altitude,Speed,Direction
         };
       });
     }
-    /* ---------------- Chart set: the single mosaic ----------------
-       A chart "set" is what gets placed on the ground: one mosaic
-       canvas over the whole padded rectangle that bounds the
-       track, built at ONE zoom by buildMosaic — the highest
-       served zoom whose tile range fits the tile cap, with the
-       canvas kept inside the pixel budget (see buildMosaic /
-       buildMosaicRange). The whole track area is drawn once, at
-       one resolution, and never changes during playback. On a
-       wide flight area that single zoom is necessarily low —
-       that is the accepted trade-off of this algorithm. */
-    function disposeChartSet(res){
-      if (res && res.texture) res.texture.dispose();
+    /* ---------------- Chart set: priority mosaic (corridor + base) ----------------
+       A chart "set" is what gets placed on the ground for one
+       layer: a list of mosaic planes over the padded rectangle
+       that bounds the track (see paddedBounds — its 50 km
+       per-side minimum padding is real chart around the track
+       and stays). Which planes are built follows a priority
+       algorithm, applied per layer at that layer's max zoom:
+
+       1. If the full padded-rectangle mosaic at the max zoom
+          fits the tile budget, the set is that single mosaic —
+          exactly the pre-corridor behaviour.
+       2. Otherwise the max-zoom tiles are ranked by distance
+          from the track and only the closest are kept, down to
+          the budget — but the corridor around the track is never
+          narrower than MIN_CORRIDOR_HALF_WIDTH_KM on each side.
+       3. If even that minimum-width corridor exceeds the
+          budget, tiles near low-altitude track portions are
+          kept first: within the corridor, tiles whose nearest
+          track point is at or below ALT_PRIORITY_FT are kept
+          before higher-altitude ones, which are trimmed first.
+       4. Only when keeping just the low-altitude corridor
+          still exceeds the budget does the zoom drop by 1 and
+          the algorithm repeats from step 1.
+       5. Whenever tiles were trimmed, a low-resolution base —
+          the padded rectangle at a lower zoom — is placed UNDER
+          the corridor, so trimmed areas show a blurry chart
+          instead of bare ground. The base is NOT counted in
+          the corridor's tile budget: the corridor keeps the
+          full budget and the base gets its own small allowance
+          (BASE_SHARE of the budget), kept coarse so building
+          it stays light (see selectBaseTiles). Both layers are
+          opaque and the corridor edge is hard (no fade): sharp
+          chart meets blurry base directly.
+
+       The tile budget is the mosaic pixel budget expressed in
+       tiles: 30M px / 256^2 = 457 tiles on desktop-class
+       screens, 12M px / 256^2 = 183 on phone-class screens —
+       the same budgets buildMosaicRange enforces on canvas
+       pixels. The set is drawn once and never changes during
+       playback. */
+    /* Minimum corridor half-width around the track, in km: when
+       tiles are trimmed to fit the budget, every tile within
+       this distance of the track is protected from trimming
+       (subject only to the altitude priority of step 3). */
+    var MIN_CORRIDOR_HALF_WIDTH_KM = 10;
+    /* Altitude priority threshold, in feet: when the minimum-
+       width corridor alone exceeds the budget, tiles whose
+       nearest track point is at or below this altitude are kept
+       before any higher-altitude corridor tile. */
+    var ALT_PRIORITY_FT = 10000;
+    /* The low-res base is not counted in the corridor's tile
+       budget: it gets its own independent allowance of this
+       share of the budget (114 of 457 tiles on desktop-class
+       screens, 45 of 183 on phone-class screens) and its zoom
+       is picked so the full padded rectangle fits that
+       allowance (see selectBaseTiles), keeping the base
+       coarse and cheap to build. The same share also sizes
+       the base's canvas pixel budget in buildCorridorSet. */
+    var BASE_SHARE = 0.25;
+    function chartTileBudget(){
+      return Math.floor((phoneClassScreen() ? 12000000 : 30000000) / 65536);
     }
-    /* Build the chart set for a layer: the single mosaic over the
-       whole track bounds (see the section comment above). The Map
-       layer's mosaic is built with NO edge fade: the baked
-       rectangular fade read as a circular fade on the plain street
-       map. The FAA chart layers keep their classic rectangular
-       edge fade. */
+    /* The track the corridor is measured against: the resampled
+       points (lat / lon / altitude in feet) of every visible
+       flight — the same points computeBounds frames. */
+    function chartTrackPoints(){
+      var pts = [];
+      flights.forEach(function(fl){
+        if (!fl.visible) return;
+        (fl.samples || []).forEach(function(s){
+          if (s && isFinite(s.lat) && isFinite(s.lon)) pts.push(s);
+        });
+      });
+      return pts;
+    }
+    /* Measure every tile of one tile range at one zoom against
+       the track: dist[i] is the tile's distance to the nearest
+       track point in km (exact for tiles near the track, a
+       chamfer-transform estimate farther away) and alt[i] is
+       that nearest point's altitude in feet (exact near the
+       track, Infinity far away). Shared by the corridor
+       selection (selectCorridorTiles) and the base selection
+       (selectBaseTiles) so both rank tiles by the same metric. */
+    function tileTrackDistances(range, z, pts){
+      var nx = range.x1 - range.x0 + 1, ny = range.y1 - range.y0 + 1;
+      var n = nx * ny;
+      var midLat = pxToLat((range.y0 + range.y1 + 1) * 128, z);
+      var kmPerPx = 40075.016 * Math.cos(midLat * Math.PI / 180) / (256 * Math.pow(2, z));
+      var tileKm = 256 * kmPerPx;
+      /* Bucket the track points by the tile they fall in, and
+         seed the distance grid: 0 on tiles the track passes
+         through, infinity elsewhere. */
+      var buckets = {};
+      var dist = new Float32Array(n);
+      var i, gx, gy;
+      for (i = 0; i < n; i++) dist[i] = Infinity;
+      pts.forEach(function(p, pi){
+        var tx = Math.floor(lonToPx(p.lon, z) / 256);
+        var ty = Math.floor(latToPx(p.lat, z) / 256);
+        tx = Math.max(range.x0, Math.min(range.x1, tx));
+        ty = Math.max(range.y0, Math.min(range.y1, ty));
+        var idx = (ty - range.y0) * nx + (tx - range.x0);
+        (buckets[idx] || (buckets[idx] = [])).push(pi);
+        dist[idx] = 0;
+      });
+      /* Distance from every tile to the nearest track tile via a
+         two-pass chamfer distance transform (weights in km; Web
+         Mercator is locally isotropic, so one tile spans tileKm
+         both ways at the range's mid latitude). */
+      var wD = tileKm * Math.SQRT2;
+      for (gy = 0; gy < ny; gy++){
+        for (gx = 0; gx < nx; gx++){
+          i = gy * nx + gx;
+          var d = dist[i];
+          if (gx > 0) d = Math.min(d, dist[i - 1] + tileKm);
+          if (gy > 0){
+            d = Math.min(d, dist[i - nx] + tileKm);
+            if (gx > 0) d = Math.min(d, dist[i - nx - 1] + wD);
+            if (gx < nx - 1) d = Math.min(d, dist[i - nx + 1] + wD);
+          }
+          dist[i] = d;
+        }
+      }
+      for (gy = ny - 1; gy >= 0; gy--){
+        for (gx = nx - 1; gx >= 0; gx--){
+          i = gy * nx + gx;
+          var d2 = dist[i];
+          if (gx < nx - 1) d2 = Math.min(d2, dist[i + 1] + tileKm);
+          if (gy < ny - 1){
+            d2 = Math.min(d2, dist[i + nx] + tileKm);
+            if (gx < nx - 1) d2 = Math.min(d2, dist[i + nx + 1] + wD);
+            if (gx > 0) d2 = Math.min(d2, dist[i + nx - 1] + wD);
+          }
+          dist[i] = d2;
+        }
+      }
+      /* For tiles near the track, replace the chamfer estimate
+         with the exact distance from the tile's rectangle to the
+         nearest track point (0 when a point falls inside the
+         tile) and record that point's altitude — the two values
+         the keep-priority is defined on. The nearest point of a
+         near tile lies within a few tiles, so a bounded bucket
+         search around the tile finds it. */
+      var alt = new Float32Array(n);
+      for (i = 0; i < n; i++) alt[i] = Infinity;
+      /* near[i] is the index into pts of tile i's nearest track
+         point (exact region only, -1 elsewhere): the along-track
+         position the base trim thins along, so a trimmed base
+         still spans the whole route (see selectBaseTiles). */
+      var near = new Int32Array(n);
+      for (i = 0; i < n; i++) near[i] = -1;
+      var exactLim = MIN_CORRIDOR_HALF_WIDTH_KM + wD;
+      var ringR = Math.ceil(exactLim / tileKm) + 1;
+      for (gy = 0; gy < ny; gy++){
+        for (gx = 0; gx < nx; gx++){
+          i = gy * nx + gx;
+          if (!(dist[i] <= exactLim)) continue;
+          var tx0 = (range.x0 + gx) * 256, ty0 = (range.y0 + gy) * 256;
+          var best = Infinity, bestAlt = Infinity, bestNear = -1;
+          for (var by = Math.max(0, gy - ringR); by <= Math.min(ny - 1, gy + ringR); by++){
+            for (var bx = Math.max(0, gx - ringR); bx <= Math.min(nx - 1, gx + ringR); bx++){
+              var cell = buckets[by * nx + bx];
+              if (!cell) continue;
+              for (var ci = 0; ci < cell.length; ci++){
+                var p = pts[cell[ci]];
+                var px = lonToPx(p.lon, z), py = latToPx(p.lat, z);
+                var dx = Math.max(tx0 - px, 0, px - (tx0 + 256));
+                var dy = Math.max(ty0 - py, 0, py - (ty0 + 256));
+                var dd = Math.sqrt(dx * dx + dy * dy) * kmPerPx;
+                if (dd < best){ best = dd; bestAlt = isFinite(p.alt) ? p.alt : Infinity; bestNear = cell[ci]; }
+              }
+            }
+          }
+          if (best < Infinity){ dist[i] = best; alt[i] = bestAlt; near[i] = bestNear; }
+        }
+      }
+      return { dist: dist, alt: alt, near: near, nx: nx, ny: ny, tileKm: tileKm, exactLim: exactLim };
+    }
+    /* Rank the tiles of one tile range at one zoom against the
+       track and choose which to keep at max zoom. Returns
+       { grid, count } — grid is a Uint8Array over the range with
+       1 for kept tiles — or null when even the low-altitude
+       minimum-width corridor exceeds the budget (the caller
+       then drops the zoom and retries). */
+    function selectCorridorTiles(range, z, pts, budget){
+      var td = tileTrackDistances(range, z, pts);
+      var nx = td.nx, ny = td.ny;
+      var n = nx * ny;
+      var dist = td.dist, alt = td.alt;
+      var tileKm = td.tileKm, exactLim = td.exactLim;
+      var i;
+      /* The protected floor: every tile within the minimum
+         corridor half-width of the track. */
+      var floorTiles = [];
+      for (i = 0; i < n; i++) if (dist[i] <= MIN_CORRIDOR_HALF_WIDTH_KM + 1e-6) floorTiles.push(i);
+      var kept = new Uint8Array(n);
+      var keptCount = 0;
+      function keep(idx){ if (!kept[idx]){ kept[idx] = 1; keptCount++; } }
+      if (floorTiles.length > budget){
+        /* Step 3: the floor alone is over budget. Low-altitude
+           corridor tiles are kept first; if those alone exceed
+           the budget, this zoom fails (step 4: drop the zoom). */
+        var lowCount = 0;
+        floorTiles.forEach(function(idx){ if (alt[idx] <= ALT_PRIORITY_FT) lowCount++; });
+        if (lowCount > budget) return null;
+        floorTiles.sort(function(a, b){
+          var la = alt[a] <= ALT_PRIORITY_FT ? 0 : 1, lb = alt[b] <= ALT_PRIORITY_FT ? 0 : 1;
+          if (la !== lb) return la - lb;
+          if (alt[a] !== alt[b]) return alt[a] - alt[b];
+          return dist[a] - dist[b];
+        });
+        for (i = 0; i < budget; i++) keep(floorTiles[i]);
+        return { grid: kept, count: keptCount };
+      }
+      /* Step 2: keep the whole floor, then the closest tiles
+         beyond it until the budget is full. Candidates are
+         gathered with an expanding distance cap so a huge tile
+         range never needs a full sort. */
+      floorTiles.forEach(keep);
+      var need = budget - keptCount;
+      if (need > 0){
+        var cand = [];
+        var caps = [exactLim + tileKm, exactLim + 4 * tileKm, exactLim + 16 * tileKm, Infinity];
+        for (var capI = 0; capI < caps.length && cand.length < need; capI++){
+          cand = [];
+          var cap = caps[capI];
+          for (i = 0; i < n; i++) if (!kept[i] && dist[i] <= cap) cand.push(i);
+        }
+        cand.sort(function(a, b){ return dist[a] - dist[b]; });
+        for (i = 0; i < Math.min(need, cand.length); i++) keep(cand[i]);
+      }
+      return { grid: kept, count: keptCount };
+    }
+    /* Choose the low-res base tiles for a corridor set. The
+       base is NOT charged against the corridor's tile budget:
+       it gets its own independent allowance of BASE_SHARE of
+       the budget (passed in as `allowance`; 114 tiles on
+       desktop, 45 on phone), while the corridor keeps the
+       full budget. The base zoom is the highest zoom below
+       the corridor zoom whose FULL padded-rectangle tile
+       count fits the allowance, so in the normal case the
+       base covers the whole padded rectangle untrimmed and
+       a corridor set always has a base (never null while
+       the allowance is positive).
+       The zoom search stops at the layer's zMin and never
+       goes below it: zMin is the lowest zoom the FAA ArcGIS
+       services actually serve (VFR_Sectional minLOD 8,
+       IFR_AreaLow minLOD 7 — confirmed 2026-11-27 against
+       the services' metadata and live tile requests: below
+       minLOD every tile request returns HTTP 404, so a base
+       at, say, VFR z6 would receive no chart tiles at all
+       and silently degrade to fallback street map). When
+       even the full rectangle at zMin exceeds the allowance
+       (a continental-scale track), the base stays at zMin
+       and is trimmed down to the allowance as a safety cap:
+       the tiles the track passes through are kept first,
+       thinned evenly along the route when they alone exceed
+       the allowance, so the base remains a band of low-res
+       chart spanning every flight end to end rather than
+       full-rectangle coverage. Returns { z, range, grid, count, trimmed }
+       with grid a Uint8Array over range, or null only when
+       the allowance itself is zero. */
+    function selectBaseTiles(pb, corridorZ, pts, allowance, budget, zMin){
+      if (allowance <= 0) return null;
+      var limit = Math.min(allowance, Math.floor(budget * BASE_SHARE));
+      if (limit <= 0) return null;
+      var baseZ = zMin;
+      var range = tileRange(pb, baseZ);
+      var n = (range.x1 - range.x0 + 1) * (range.y1 - range.y0 + 1);
+      for (var z2 = corridorZ - 1; z2 >= zMin; z2--){
+        var br = tileRange(pb, z2);
+        var cnt = (br.x1 - br.x0 + 1) * (br.y1 - br.y0 + 1);
+        if (cnt <= limit){ baseZ = z2; range = br; n = cnt; break; }
+      }
+      var grid = new Uint8Array(n);
+      var i;
+      if (n <= limit){
+        for (i = 0; i < n; i++) grid[i] = 1;
+        return { z: baseZ, range: range, grid: grid, count: n, trimmed: false };
+      }
+      /* Safety cap: the full rectangle at the lowest served
+         zoom still exceeds the allowance, so the base is
+         trimmed to a band along the track. The trim must
+         never drop a whole stretch of the route: the tiles
+         the track itself passes through (distance 0) are the
+         spine and are kept first — and when even the spine
+         alone exceeds the allowance (51 spine tiles against
+         a 45-tile phone allowance for a two-flight
+         transcontinental load), only the spine tiles the
+         track barely enters (corner clips, ranked by how
+         many track points fall in the tile) are dropped,
+         never the route's end tiles and never two along-track
+         neighbours, so the band still runs the full length of
+         every flight, departure and arrival included.
+         (Ranking by distance alone ties at 0 for every spine
+         tile, and the tie fell to tile index order —
+         north-west first — which silently dropped the
+         departure end of the route: no base map around the
+         origin airport at all.) Any allowance left after
+         the spine is filled with the nearest remaining tiles,
+         widening the band. */
+      var td = tileTrackDistances(range, baseZ, pts);
+      var keptCount = 0;
+      function keepBase(idx){ if (!grid[idx]){ grid[idx] = 1; keptCount++; } }
+      var spine = [];
+      for (i = 0; i < n; i++) if (td.dist[i] <= 1e-9 && td.near[i] >= 0) spine.push(i);
+      spine.sort(function(a, b){
+        if (td.near[a] !== td.near[b]) return td.near[a] - td.near[b];
+        return a - b;
+      });
+      if (spine.length > limit){
+        /* The spine alone exceeds the allowance: drop the
+           tiles the track spends the fewest track points in
+           — corner clips the route barely enters, whose
+           along-track neighbours cover the area the camera
+           actually looks at — never the route's first or last
+           spine tile and never two along-track neighbours, so
+           the holes stay small, isolated and away from the
+           endpoints. */
+        var bnx2 = range.x1 - range.x0 + 1;
+        var cnt = {};
+        pts.forEach(function(p){
+          var ptx = Math.floor(lonToPx(p.lon, baseZ) / 256);
+          var pty = Math.floor(latToPx(p.lat, baseZ) / 256);
+          var pidx = (pty - range.y0) * bnx2 + (ptx - range.x0);
+          cnt[pidx] = (cnt[pidx] || 0) + 1;
+        });
+        var posInSpine = {};
+        spine.forEach(function(idx, si){ posInSpine[idx] = si; });
+        var dropCand = spine.slice(1, -1).sort(function(a, b){
+          return (cnt[a] || 0) - (cnt[b] || 0) || td.near[a] - td.near[b];
+        });
+        var dropped = {};
+        var toDrop = spine.length - limit;
+        dropCand.forEach(function(idx){
+          if (toDrop <= 0) return;
+          var si = posInSpine[idx];
+          if (dropped[spine[si - 1]] || dropped[spine[si + 1]]) return;
+          dropped[idx] = 1; toDrop--;
+        });
+        if (toDrop > 0) dropCand.forEach(function(idx){
+          if (toDrop <= 0 || dropped[idx]) return;
+          dropped[idx] = 1; toDrop--;
+        });
+        spine.forEach(function(idx){ if (!dropped[idx]) keepBase(idx); });
+      } else {
+        spine.forEach(keepBase);
+      }
+      if (keptCount < limit){
+        var order = [];
+        for (i = 0; i < n; i++) if (!grid[i]) order.push(i);
+        order.sort(function(a, b){
+          if (td.dist[a] !== td.dist[b]) return td.dist[a] - td.dist[b];
+          return a - b;
+        });
+        for (i = 0; i < order.length && keptCount < limit; i++) keepBase(order[i]);
+      }
+      return { z: baseZ, range: range, grid: grid, count: keptCount, trimmed: true };
+    }
+    /* Decide the shape of one layer's chart set (see the section
+       comment): a single full mosaic, or a corridor + base at a
+       chosen zoom. Returns null when no zoom works — the caller
+       then falls back to the classic buildMosaic behaviour. */
+    function planChartSet(bounds, layer){
+      var pts = chartTrackPoints();
+      if (!pts.length) return null;
+      var pb = paddedBounds(bounds);
+      var zz = layerZooms(layer);
+      var budget = chartTileBudget();
+      for (var z = zz.zMax; z >= zz.zMin; z--){
+        var range = tileRange(pb, z);
+        var total = (range.x1 - range.x0 + 1) * (range.y1 - range.y0 + 1);
+        if (total <= budget) return { type: 'single', z: z, range: range, pb: pb, budget: budget };
+        var sel = selectCorridorTiles(range, z, pts, budget);
+        if (sel) return { type: 'corridor', z: z, range: range, pb: pb, budget: budget, kept: sel };
+      }
+      return null;
+    }
+    /* Build a corridor set: the kept max-zoom tiles as one or
+       more mosaic chunks (each at most 16x16 tiles, well under
+       the 8192 px canvas cap, all sharing one supersample scale
+       sized so the whole corridor stays inside the pixel
+       budget), over a low-res base with its own independent
+       tile allowance (see selectBaseTiles). Chunk canvases
+       are transparent where no tile was kept, so the base shows
+       through there; both layers are opaque where they have
+       tiles and the corridor edge is hard — no fade anywhere
+       in a corridor set. */
+    function buildCorridorSet(plan, layer){
+      var z = plan.z, range = plan.range, kept = plan.kept;
+      var nx = range.x1 - range.x0 + 1;
+      var pxBudget = phoneClassScreen() ? 12000000 : 30000000;
+      var corrScale = Math.min(1.75, Math.sqrt(pxBudget / (kept.count * 65536)));
+      var jobs = [];
+      /* Low-res base first (its planes end up first in the list
+         and are placed lowest). The base is not charged against
+         the corridor's budget: it gets its own allowance of
+         BASE_SHARE of the budget (see selectBaseTiles), so it
+         exists even though the corridor keeps every tile of
+         its budget — the full padded rectangle when that fits
+         the allowance, otherwise the tiles nearest the track.
+         Like the
+         corridor it is built as 16x16-block chunks over the
+         bounding box of each block's kept tiles, all sharing
+         one supersample scale, so a trimmed base is a band of
+         planes around the corridor rather than one oversized
+         canvas. Base tiles are fetched with chartFill, so a
+         tile with no chart content at the base zoom is filled
+         from a lower-zoom chart tile instead of a plain-blue
+         OSM tile. */
+      var zz = layerZooms(layer);
+      var baseSel = selectBaseTiles(plan.pb, z, chartTrackPoints(),
+        Math.floor(plan.budget * BASE_SHARE), plan.budget, zz.zMin);
+      if (baseSel){
+        var bRange = baseSel.range;
+        var bnx = bRange.x1 - bRange.x0 + 1;
+        var baseScale = Math.min(1.75, Math.sqrt(Math.floor(pxBudget * BASE_SHARE) / (baseSel.count * 65536)));
+        for (var bby = bRange.y0; bby <= bRange.y1; bby += 16){
+          for (var bbx = bRange.x0; bbx <= bRange.x1; bbx += 16){
+            var bMinTx = Infinity, bMaxTx = -Infinity, bMinTy = Infinity, bMaxTy = -Infinity;
+            for (var bty = bby; bty <= Math.min(bby + 15, bRange.y1); bty++){
+              for (var btx = bbx; btx <= Math.min(bbx + 15, bRange.x1); btx++){
+                if (baseSel.grid[(bty - bRange.y0) * bnx + (btx - bRange.x0)]){
+                  if (btx < bMinTx) bMinTx = btx; if (btx > bMaxTx) bMaxTx = btx;
+                  if (bty < bMinTy) bMinTy = bty; if (bty > bMaxTy) bMaxTy = bty;
+                }
+              }
+            }
+            if (bMinTx === Infinity) continue;
+            (function(chunkRange){
+              jobs.push(buildMosaicRange(chunkRange, baseSel.z, layer, {
+                noEdgeFade: true, forceScale: baseScale, chartFill: layer !== 'map',
+                tileFilter: function(tx, ty){ return !!baseSel.grid[(ty - bRange.y0) * bnx + (tx - bRange.x0)]; }
+              }).then(function(res){ res.y = -0.26; return res; }));
+            })({ x0: bMinTx, x1: bMaxTx, y0: bMinTy, y1: bMaxTy });
+          }
+        }
+      }
+      /* Corridor chunks: partition the range into 16x16 blocks
+         and build one mosaic per block that holds kept tiles,
+         over the bounding box of that block's kept tiles. */
+      for (var by = range.y0; by <= range.y1; by += 16){
+        for (var bx = range.x0; bx <= range.x1; bx += 16){
+          var minTx = Infinity, maxTx = -Infinity, minTy = Infinity, maxTy = -Infinity;
+          for (var ty = by; ty <= Math.min(by + 15, range.y1); ty++){
+            for (var tx = bx; tx <= Math.min(bx + 15, range.x1); tx++){
+              if (kept.grid[(ty - range.y0) * nx + (tx - range.x0)]){
+                if (tx < minTx) minTx = tx; if (tx > maxTx) maxTx = tx;
+                if (ty < minTy) minTy = ty; if (ty > maxTy) maxTy = ty;
+              }
+            }
+          }
+          if (minTx === Infinity) continue;
+          (function(chunkRange){
+            jobs.push(buildMosaicRange(chunkRange, z, layer, {
+              noEdgeFade: true, transparentBg: true, forceScale: corrScale,
+              tileFilter: function(tx, ty){ return !!kept.grid[(ty - range.y0) * nx + (tx - range.x0)]; }
+            }).then(function(res){ res.y = -0.20; return res; }));
+          })({ x0: minTx, x1: maxTx, y0: minTy, y1: maxTy });
+        }
+      }
+      return Promise.all(jobs).then(function(parts){
+        var stats = { baseLoaded: 0, chartLoaded: 0, chartTried: 0, fallbackLoaded: 0,
+                      chartTiles: 0, osmTiles: 0, failedTiles: 0 };
+        parts.forEach(function(p){
+          if (!p.stats) return;
+          stats.baseLoaded += p.stats.baseLoaded || 0;
+          stats.chartLoaded += p.stats.chartLoaded || 0;
+          stats.chartTried += p.stats.chartTried || 0;
+          stats.fallbackLoaded += p.stats.fallbackLoaded || 0;
+          stats.chartTiles += p.stats.chartTiles || 0;
+          stats.osmTiles += p.stats.osmTiles || 0;
+          stats.failedTiles += p.stats.failedTiles || 0;
+        });
+        if (typeof console !== 'undefined' && console.info)
+          console.info('[chart] corridor set tiles: chart=' + stats.chartTiles +
+            ' osm=' + stats.osmTiles + ' failed=' + stats.failedTiles);
+        /* The set's extent is the corridor range's (the full
+           padded rectangle, tile-aligned): it sizes the ground
+           cover in placeChart, whichever base planes exist. */
+        var first = parts[0];
+        return { planes: parts, stats: stats, texW: first.texW, texH: first.texH,
+                 west: pxToLon(range.x0 * 256, z), east: pxToLon((range.x1 + 1) * 256, z),
+                 north: pxToLat(range.y0 * 256, z), south: pxToLat((range.y1 + 1) * 256, z) };
+      });
+    }
+    function disposeChartSet(res){
+      if (!res) return;
+      if (res.planes) res.planes.forEach(function(pl){ if (pl.texture) pl.texture.dispose(); });
+      else if (res.texture) res.texture.dispose();
+    }
+    /* Build the chart set for a layer (see the section comment
+       above): a single mosaic when the full rectangle fits the
+       tile budget at the layer's max zoom, otherwise a max-zoom
+       corridor over a low-res base. The Map layer's single
+       mosaic is built with NO edge fade: the baked rectangular
+       fade read as a circular fade on the plain street map. The
+       FAA chart layers keep their classic rectangular edge fade
+       on the single-mosaic path; corridor sets never fade. */
     function buildChartSet(bounds, layer){
-      return buildMosaic(bounds, layer, layer === 'map' ? { noEdgeFade: true } : undefined);
+      var fadeOpts = layer === 'map' ? { noEdgeFade: true } : undefined;
+      var plan = planChartSet(bounds, layer);
+      if (!plan) return buildMosaic(bounds, layer, fadeOpts);
+      if (plan.type === 'corridor') return buildCorridorSet(plan, layer);
+      return buildMosaicRange(plan.range, plan.z, layer, fadeOpts).then(function(res){
+        res.y = -0.20;
+        return { planes: [res], stats: res.stats, texW: res.texW, texH: res.texH,
+                 west: res.west, east: res.east, north: res.north, south: res.south };
+      });
     }
     var mosaicCache = {};
     var mosaicPending = {};
@@ -9000,15 +9614,18 @@ Timestamp,UTC,Callsign,Position,Altitude,Speed,Direction
       mat.customProgramCacheKey = function(){ return 'chart-sharp-v3'; };
       return mat;
     }
-    /* Place the chart set into the chart holder group: the set
-       is the single mosaic (see buildChartSet), so this places
-       its one plane, with its own chart material (its own
-       texture and sharpening texel), at the base height just
-       above the ground plane. No fade is applied here — the
-       chart shows exactly where its tiles are (the FAA layers'
-       only fade is the one baked into the mosaic canvas edges).
-       The texture belongs to the mosaic cache — only the
-       per-placement material is disposed here. */
+    /* Place the chart set into the chart holder group: one
+       plane per mosaic in the set (see buildChartSet) — a
+       single plane for a single-mosaic set, or the low-res
+       base at y=-0.26 with the corridor chunks at y=-0.20
+       above it — each with its own chart material (its own
+       texture and sharpening texel), just above the ground
+       plane. No fade is applied here — the chart shows exactly
+       where its tiles are (the FAA layers' only fade is the
+       one baked into a single mosaic's canvas edges; corridor
+       sets are unfaded). The textures belong to the mosaic
+       cache — only the per-placement materials are disposed
+       here. */
     var chartPlaneGeo = null;
     function placeChart(res, holder){
       if (!res || !localFrame) return;
@@ -9019,20 +9636,24 @@ Timestamp,UTC,Callsign,Position,Altitude,Speed,Direction
         if (old.material) old.material.dispose();
       }
       if (!chartPlaneGeo) chartPlaneGeo = new THREE.PlaneGeometry(1, 1);
-      var texel = (res.texW && res.texH) ? { value: new THREE.Vector2(1 / res.texW, 1 / res.texH) } : null;
-      var w = Math.max(1, (res.east - res.west) * f.cosLat * f.K);
-      var d = Math.max(1, (res.north - res.south) * f.K);
-      var px = ((res.west + res.east) / 2 - f.lon0) * f.cosLat * f.K;
-      var pz = -(((res.north + res.south) / 2) - f.lat0) * f.K;
-      var mat = makeChartMaterial(texel);
-      mat.map = res.texture; mat.color.set(0xffffff); mat.needsUpdate = true;
-      var mesh = new THREE.Mesh(chartPlaneGeo, mat);
-      mesh.rotation.x = -Math.PI / 2;
-      mesh.scale.set(w, d, 1);
-      mesh.position.x = px;
-      mesh.position.y = -0.20;
-      mesh.position.z = pz;
-      holder.add(mesh);
+      var planes = res.planes || [{ texture: res.texture, texW: res.texW, texH: res.texH,
+                                    west: res.west, east: res.east, north: res.north, south: res.south, y: -0.20 }];
+      planes.forEach(function(pl){
+        var texel = (pl.texW && pl.texH) ? { value: new THREE.Vector2(1 / pl.texW, 1 / pl.texH) } : null;
+        var w = Math.max(1, (pl.east - pl.west) * f.cosLat * f.K);
+        var d = Math.max(1, (pl.north - pl.south) * f.K);
+        var px = ((pl.west + pl.east) / 2 - f.lon0) * f.cosLat * f.K;
+        var pz = -(((pl.north + pl.south) / 2) - f.lat0) * f.K;
+        var mat = makeChartMaterial(texel);
+        mat.map = pl.texture; mat.color.set(0xffffff); mat.needsUpdate = true;
+        var mesh = new THREE.Mesh(chartPlaneGeo, mat);
+        mesh.rotation.x = -Math.PI / 2;
+        mesh.scale.set(w, d, 1);
+        mesh.position.x = px;
+        mesh.position.y = (pl.y != null ? pl.y : -0.20);
+        mesh.position.z = pz;
+        holder.add(mesh);
+      });
       holder.visible = true;
       if (localGround){
         var w = (res.east - res.west) * f.cosLat * f.K;
@@ -9119,8 +9740,8 @@ Timestamp,UTC,Callsign,Position,Altitude,Speed,Direction
       ground.rotation.x = -Math.PI/2; ground.position.y = -0.4;
       localGroup.add(ground);
       /* chart holder (real map tiles as the ground texture): a
-         group whose child placeChart fills with the single
-         mosaic's one plane. Starts hidden; the first placement
+         group whose children placeChart fills with the chart
+         set's plane(s). Starts hidden; the first placement
          shows it, and later layer switches keep the old plane up
          until the replacement mosaic is placed in one go. */
       var chartGroup = new THREE.Group();
